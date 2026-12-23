@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing version tag to publish
         required: true
-        default: v1.1.1
+        default: v1.2.0
 
 permissions:
   contents: write
@@ -63,28 +63,66 @@ jobs:
           version = tag.removeprefix('v')
           output = Path('dist')
           output.mkdir(exist_ok=True)
+
+          def has_tagged(path):
+              return subprocess.run(
+                  ['git', 'cat-file', '-e', f'{tag}:{path}'],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+              ).returncode == 0
+
           def tagged(path):
               return subprocess.check_output(['git', 'show', f'{tag}:{path}'])
+
+          manifest = json.loads(tagged('manifest.json'))
+          assert manifest['version'] == version, 'Tag/manifest version mismatch'
+          assert manifest['permissions'] == ['storage'], 'Unexpected permissions'
+
           filename = f'reel-focus-{version}.zip'
-          package = tagged(f'packages/{filename}')
-          checksum = tagged(f'packages/{filename}.sha256')
-          expected, named = checksum.decode().strip().split()
-          assert named == filename, 'Checksum refers to another file'
-          assert hashlib.sha256(package).hexdigest() == expected, 'ZIP checksum mismatch'
-          with zipfile.ZipFile(io.BytesIO(package)) as archive:
-              assert archive.testzip() is None, 'Corrupt ZIP'
-              manifest = json.loads(archive.read('manifest.json'))
-              assert manifest['version'] == version, 'Tag/manifest version mismatch'
-              assert manifest['permissions'] == ['storage'], 'Unexpected permissions'
-              for name in archive.namelist():
-                  assert not name.startswith('/') and '..' not in Path(name).parts
-                  assert archive.read(name) == tagged(name), f'ZIP differs from tag: {name}'
-          notes = Path('RELEASE.md').read_bytes()
-          assert notes.startswith(f'# Reel Focus v{version}\n'.encode()), 'Release notes version mismatch'
+          if has_tagged(f'packages/{filename}'):
+              # Legacy tags committed prebuilt packages; verify exact checksum and tag contents.
+              package = tagged(f'packages/{filename}')
+              checksum = tagged(f'packages/{filename}.sha256')
+              expected, named = checksum.decode().strip().split()
+              assert named == filename, 'Checksum refers to another file'
+              assert hashlib.sha256(package).hexdigest() == expected, 'ZIP checksum mismatch'
+              with zipfile.ZipFile(io.BytesIO(package)) as archive:
+                  assert archive.testzip() is None, 'Corrupt ZIP'
+                  for name in archive.namelist():
+                      assert not name.startswith('/') and '..' not in Path(name).parts
+                      assert archive.read(name) == tagged(name), f'ZIP differs from tag: {name}'
+          else:
+              # Build a deterministic installable ZIP directly from the immutable git tag.
+              files = {'manifest.json', 'README.md'}
+              for optional in ('LICENSE', 'docs/preview.png', 'popup.css', 'popup.js'):
+                  if has_tagged(optional):
+                      files.add(optional)
+              files.update(manifest.get('icons', {}).values())
+              action = manifest.get('action', {})
+              if action.get('default_popup'):
+                  files.add(action['default_popup'])
+              files.update(action.get('default_icon', {}).values())
+              for cs in manifest.get('content_scripts', []):
+                  files.update(cs.get('js', []))
+                  files.update(cs.get('css', []))
+
+              buf = io.BytesIO()
+              with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                  for name in sorted(files):
+                      assert not name.startswith('/') and '..' not in Path(name).parts
+                      info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      info.external_attr = 0o644 << 16
+                      archive.writestr(info, tagged(name))
+              package = buf.getvalue()
+              expected = hashlib.sha256(package).hexdigest()
+              checksum = f'{expected}  {filename}\n'.encode()
+
+          notes = tagged('RELEASE.md')
+          assert notes.splitlines()[:1] == [f'# Reel Focus v{version}'.encode()], 'Release notes version mismatch'
           (output / filename).write_bytes(package)
           (output / f'{filename}.sha256').write_bytes(checksum)
           (output / 'RELEASE.md').write_bytes(notes)
-          print(f'Validated {filename}: {len(package)} bytes; SHA-256 {expected}')
+          print(f'Staged {filename}: {len(package)} bytes; SHA-256 {expected}')
           PY
 
       - name: Publish GitHub release with ZIP, checksum, and complete notes

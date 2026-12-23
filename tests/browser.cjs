@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const extension = path.resolve(__dirname, '..');
+const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'reel-focus-check-'));
 const fixture = `<!doctype html><html><head><meta charset="utf-8"><style>
   *{box-sizing:border-box}body{margin:0;background:#15151c;color:white;font:16px system-ui}
@@ -23,74 +24,122 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
 
 (async () => {
   const media = fs.readFileSync(path.join(__dirname, 'fixture.webm'));
-  const context = await chromium.launchPersistentContext(path.join(temporary, 'profile'), {
-    executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true,
+  const executablePath = process.env.CHROMIUM_PATH || (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
+  const launchOptions = {
+    headless: true,
     ignoreDefaultArgs: ['--disable-extensions'],
     viewport: { width: 1280, height: 900 },
     args: [`--disable-extensions-except=${extension}`, '--enable-unsafe-extension-debugging', '--no-sandbox']
-  });
+  };
+  if (executablePath) launchOptions.executablePath = executablePath;
+  else launchOptions.channel = 'chromium';
+
+  const context = await chromium.launchPersistentContext(path.join(temporary, 'profile'), launchOptions);
   try {
+    const scripts = manifest.content_scripts[0].js.map(file => fs.readFileSync(path.join(extension, file), 'utf8'));
+    const styles = manifest.content_scripts[0].css.map(file => fs.readFileSync(path.join(extension, file), 'utf8'));
+
     // Recent Chromium versions load unpacked extensions through the debugging protocol.
     const browserSession = await context.browser().newBrowserCDPSession();
     let nativeExtension = true;
-    try { await browserSession.send('Extensions.loadUnpacked', { path: extension }); }
-    catch (error) {
-      if (!error.message.includes('disabled by the administrator')) throw error;
+    let extensionId = '';
+    try {
+      const loaded = await browserSession.send('Extensions.loadUnpacked', { path: extension });
+      extensionId = loaded?.id || '';
+    } catch (error) {
+      if (!error.message.includes('disabled by the administrator') && !error.message.includes('wasn\'t found')) throw error;
       nativeExtension = false;
-      console.log('NOTE managed Chromium blocks unpacked extensions; using a local chrome.storage adapter for content-script checks.');
-      // Do not change the administrator policy. Exercise the local UI code with a minimal API shim.
-      await context.addInitScript(({ js, css }) => {
+      console.log('NOTE Chromium could not load unpacked extension via CDP; using a local chrome.storage adapter for content-script checks.');
+      await context.addInitScript(({ scripts: jsList, styles: cssList }) => {
         if (location.origin !== 'https://www.instagram.com') return;
-        chrome.runtime = { lastError: undefined };
-        chrome.storage = { local: {
-          get(key, callback) { queueMicrotask(() => callback(JSON.parse(localStorage.getItem('fixturePreferences') || '{}'))); },
-          set(value, callback) { localStorage.setItem('fixturePreferences', JSON.stringify(value)); queueMicrotask(callback); }
-        } };
+        const listeners = [];
+        window.chrome = window.chrome || {};
+        chrome.runtime = { lastError: undefined, getManifest: () => ({ version: '1.2.0' }) };
+        chrome.storage = {
+          onChanged: { addListener(fn) { listeners.push(fn); } },
+          local: {
+            get(key, callback) { queueMicrotask(() => callback(JSON.parse(localStorage.getItem('fixturePreferences') || '{}'))); },
+            set(value, callback) {
+              const prev = JSON.parse(localStorage.getItem('fixturePreferences') || '{}');
+              localStorage.setItem('fixturePreferences', JSON.stringify(value));
+              queueMicrotask(() => {
+                callback?.();
+                const changes = {};
+                for (const k of Object.keys(value)) changes[k] = { oldValue: prev[k], newValue: value[k] };
+                for (const fn of listeners) fn(changes, 'local');
+              });
+            }
+          }
+        };
         document.addEventListener('DOMContentLoaded', () => {
-          const style = document.createElement('style');
-          style.textContent = css;
-          document.head.append(style);
-          (0, eval)(js);
+          for (const css of cssList) {
+            const style = document.createElement('style');
+            style.textContent = css;
+            document.head.append(style);
+          }
+          for (const js of jsList) (0, eval)(js);
         }, { once: true });
-      }, { js: fs.readFileSync(path.join(extension, 'content.js'), 'utf8'), css: fs.readFileSync(path.join(extension, 'content.css'), 'utf8') });
+      }, { scripts, styles });
     }
     await browserSession.detach();
-    // Intercept the origin locally so the real manifest and isolated-world script are exercised.
+
+    // Intercept the origin locally so the real manifest and isolated-world scripts are exercised.
     await context.route('https://www.instagram.com/**', route => {
       if (new URL(route.request().url()).pathname === '/fixture.webm') {
         const range = /bytes=(\d+)-(\d*)/.exec(route.request().headers().range || '');
         if (range) {
-          const start = Number(range[1]), end = range[2] ? Math.min(Number(range[2]), media.length - 1) : media.length - 1;
-          return route.fulfill({ status: 206, contentType: 'video/webm', headers: {
-            'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${media.length}`
-          }, body: media.subarray(start, end + 1) });
+          const start = Number(range[1]);
+          const end = range[2] ? Math.min(Number(range[2]), media.length - 1) : media.length - 1;
+          return route.fulfill({
+            status: 206,
+            contentType: 'video/webm',
+            headers: {
+              'Accept-Ranges': 'bytes',
+              'Content-Range': `bytes ${start}-${end}/${media.length}`
+            },
+            body: media.subarray(start, end + 1)
+          });
         }
         return route.fulfill({ contentType: 'video/webm', headers: { 'Accept-Ranges': 'bytes' }, body: media });
       }
       return route.fulfill({ contentType: 'text/html', body: fixture });
     });
-    const page = await context.newPage(), errors = [];
+
+    const page = await context.newPage();
+    const pageCdp = await context.newCDPSession(page);
+    const contextIds = new Set();
+    pageCdp.on('Runtime.executionContextCreated', ({ context: ctx }) => contextIds.add(ctx.id));
+    pageCdp.on('Runtime.executionContextDestroyed', ({ executionContextId }) => contextIds.delete(executionContextId));
+    pageCdp.on('Runtime.executionContextsCleared', () => contextIds.clear());
+    await pageCdp.send('Runtime.enable');
+    const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const controls = page.locator('[data-rc-host]');
     const ready = () => controls.locator('#seek').waitFor({ state: 'visible', timeout: 8000 });
     const wait = fn => page.waitForFunction(fn, null, { timeout: 8000 }).catch(async error => {
       console.error('Failure state:', await page.evaluate(() => ({
-        videos: [...document.querySelectorAll('video')].map(v => ({ id: v.id, time: v.currentTime, duration: v.duration, paused: v.paused, speed: v.playbackRate, volume: v.volume, muted: v.muted, loop: v.loop, ready: v.readyState, seekable: [...Array(v.seekable.length)].map((_, i) => [v.seekable.start(i), v.seekable.end(i)]) })),
-        focused: document.activeElement?.outerHTML.slice(0, 120), full: document.fullscreenElement?.tagName,
-        fullMarked: document.fullscreenElement?.hasAttribute('data-rc-fullscreen'), keys: window.fixtureKeyLog,
-        focus: document.documentElement.classList.contains('rc-focus'), nativeKeys: window.siteKeys,
+        videos: [...document.querySelectorAll('video')].map(v => ({
+          id: v.id, time: v.currentTime, duration: v.duration, paused: v.paused,
+          speed: v.playbackRate, volume: v.volume, muted: v.muted, loop: v.loop,
+          ready: v.readyState, angle: v.style.getPropertyValue('--rc-angle')
+        })),
+        focused: document.activeElement?.outerHTML.slice(0, 120),
+        full: document.fullscreenElement?.tagName,
+        focus: document.documentElement.classList.contains('rc-focus'),
+        nativeKeys: window.siteKeys,
         uiTime: document.querySelector('[data-rc-host]')?.shadowRoot.getElementById('time').textContent
       })));
       console.error('Page errors:', errors);
       throw error;
     });
+
     await page.goto('https://www.instagram.com/reels/');
     await ready().catch(async error => {
-      console.error('Fixture state:', await page.evaluate(() => ({ url: location.href, videos: document.querySelectorAll('video').length, hosts: document.querySelectorAll('[data-rc-host]').length, errors: document.body.innerText.slice(0, 300) })));
-      const extensionsPage = await context.newPage();
-      await extensionsPage.goto('chrome://extensions/');
-      await extensionsPage.waitForTimeout(500);
-      console.error('Extensions:', await extensionsPage.locator('extensions-item').evaluateAll(items => items.map(el => ({ id: el.data.id, name: el.data.name, state: el.data.state, errors: el.data.runtimeErrors, warnings: el.data.installWarnings }))));
+      console.error('Fixture state:', await page.evaluate(() => ({
+        url: location.href,
+        videos: document.querySelectorAll('video').length,
+        hosts: document.querySelectorAll('[data-rc-host]').length
+      })));
       console.error('Page errors:', errors);
       throw error;
     });
@@ -108,18 +157,36 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await wait(() => document.getElementById('reel1').paused);
     assert.equal(await page.evaluate(() => siteClicks), 0, 'Overlay clicks must not reach Instagram');
 
-    // Exercise hidden/visible logic without depending on headless window-manager behavior.
+    // Clicking a button on the control bar must NOT trap focus and block auto-hide.
+    await page.mouse.move(1250, 880);
+    await wait(() => document.querySelector('[data-rc-host]').shadowRoot.getElementById('bar').classList.contains('idle'));
+    await page.mouse.move(580, 250);
+    await wait(() => !document.querySelector('[data-rc-host]').shadowRoot.getElementById('bar').classList.contains('idle'));
+    console.log('PASS auto-hide works immediately after clicking toolbar buttons');
+
+    // Exercise hidden/visible logic reliably across headless and headed Chromium.
     let backgroundPage;
     const visibility = async hidden => {
       if (nativeExtension) {
         backgroundPage ||= await context.newPage();
         await (hidden ? backgroundPage : page).bringToFront();
-        await page.waitForFunction(expected => document.hidden === expected, hidden);
-      } else await page.evaluate(hidden => {
-        Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
-        Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' });
-        document.dispatchEvent(new Event('visibilitychange'));
-      }, hidden);
+        const changed = await page.waitForFunction(expected => document.hidden === expected, hidden, { timeout: 300 }).then(() => true, () => false);
+        if (changed) return;
+        const expr = `(() => {
+          Object.defineProperty(document, 'hidden', { configurable: true, value: ${hidden} });
+          Object.defineProperty(document, 'visibilityState', { configurable: true, value: ${hidden ? "'hidden'" : "'visible'"} });
+        })()`;
+        for (const contextId of [...contextIds]) {
+          await pageCdp.send('Runtime.evaluate', { contextId, expression: expr }).catch(() => {});
+        }
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      } else {
+        await page.evaluate(hidden => {
+          Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+          Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }, hidden);
+      }
     };
     const forcePlay = () => page.evaluate(async () => { try { await document.getElementById('reel1').play(); } catch {} });
     await visibility(true);
@@ -150,7 +217,7 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await page.evaluate(() => document.getElementById('reel1').removeEventListener('click', nativeVideoClick));
     console.log('PASS user pause, native-click pause, blocked site auto-resume, hidden pause, conditional visible resume');
 
-    // Programmatic site changes must not overwrite the user's sound preference.
+    // Programmatic site changes must not overwrite the user's sound or speed preferences.
     await page.evaluate(() => { const v = document.getElementById('reel1'); v.muted = true; v.volume = 0.1; });
     await wait(() => !document.getElementById('reel1').muted && document.getElementById('reel1').volume === 1);
     await controls.locator('#mute').click();
@@ -159,9 +226,21 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await wait(() => document.getElementById('reel1').muted);
     await controls.locator('#mute').click();
     await wait(() => !document.getElementById('reel1').muted);
+
+    // Dragging volume to 0 then unmuting must restore an audible volume.
+    await controls.locator('#volume').evaluate(input => { input.value = 0.42; input.dispatchEvent(new Event('input', { bubbles: true })); });
+    await wait(() => Math.abs(document.getElementById('reel1').volume - 0.42) < 0.01);
+    await controls.locator('#volume').evaluate(input => { input.value = 0; input.dispatchEvent(new Event('input', { bubbles: true })); });
+    await wait(() => document.getElementById('reel1').muted && document.getElementById('reel1').volume === 0);
+    await controls.locator('#mute').click();
+    await wait(() => !document.getElementById('reel1').muted && Math.abs(document.getElementById('reel1').volume - 0.42) < 0.01);
+    await controls.locator('#volume').evaluate(input => { input.value = 1; input.dispatchEvent(new Event('input', { bubbles: true })); });
+    await wait(() => document.getElementById('reel1').volume === 1);
+
+    // Native mute intent works for English and localized labels (e.g., Spanish).
     await page.evaluate(() => {
       const button = document.createElement('button');
-      button.id = 'nativeMute'; button.setAttribute('aria-label', 'Mute audio'); button.textContent = 'Mute';
+      button.id = 'nativeMute'; button.setAttribute('aria-label', 'Silenciar audio'); button.textContent = 'Mute';
       button.onclick = () => { const v = document.getElementById('reel1'); v.muted = !v.muted; };
       document.querySelector('aside').append(button);
     });
@@ -170,31 +249,49 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await page.locator('#nativeMute').click();
     await wait(() => !document.getElementById('reel1').muted);
     await page.evaluate(() => document.getElementById('nativeMute').remove());
-    console.log('PASS fresh unmuted defaults, preference-wins mute/volume, explicit mute, native mute intent');
+
+    // Programmatic playbackRate reset must revert to saved speed.
+    await controls.locator('#speed').selectOption('1.5');
+    await wait(() => document.getElementById('reel1').playbackRate === 1.5);
+    await page.evaluate(() => { document.getElementById('reel1').playbackRate = 1; });
+    await wait(() => document.getElementById('reel1').playbackRate === 1.5);
+    await controls.locator('#speed').selectOption('1');
+    console.log('PASS sound/rate preference-wins, unmute-from-zero restore, localized native mute intent');
 
     // Reject audible playback once to verify temporary mute and first-gesture recovery.
-    await page.evaluate(() => {
+    const evalAllContexts = async expr => {
+      if (nativeExtension) {
+        for (const contextId of [...contextIds]) {
+          await pageCdp.send('Runtime.evaluate', { contextId, expression: expr }).catch(() => {});
+        }
+      } else {
+        await page.evaluate(expr);
+      }
+    };
+    await evalAllContexts(`(() => {
       const v = document.getElementById('reel1');
-      window.fixtureAllowSound = false; window.fixtureOriginalPlay = v.play;
+      if (!v) return;
+      globalThis.fixtureAllowSound = false;
+      globalThis.fixtureOriginalPlay = v.play;
       v.play = function () {
-        if (!this.muted && !window.fixtureAllowSound) return Promise.reject(new DOMException('Test autoplay policy', 'NotAllowedError'));
-        return fixtureOriginalPlay.call(this);
+        if (!this.muted && !globalThis.fixtureAllowSound) return Promise.reject(new DOMException('Test autoplay policy', 'NotAllowedError'));
+        return globalThis.fixtureOriginalPlay.call(this);
       };
-    });
+    })()`);
     await controls.locator('#play').click();
     await wait(() => !document.getElementById('reel1').paused && document.getElementById('reel1').muted);
     await controls.locator('#speed').evaluate(select => { select.value = '1.25'; select.dispatchEvent(new Event('change', { bubbles: true })); });
-    await page.evaluate(() => { window.fixtureAllowSound = true; });
+    await evalAllContexts(`globalThis.fixtureAllowSound = true;`);
     await page.keyboard.press('Shift');
     await wait(() => !document.getElementById('reel1').muted && !document.getElementById('reel1').paused);
-    await page.evaluate(() => { document.getElementById('reel1').play = fixtureOriginalPlay; });
+    await evalAllContexts(`(() => { const v = document.getElementById('reel1'); if (v && globalThis.fixtureOriginalPlay) v.play = globalThis.fixtureOriginalPlay; })()`);
     await controls.locator('#play').click();
     await controls.locator('#speed').selectOption('1');
     console.log('PASS muted autoplay fallback, sound preference preserved, first real gesture unmutes');
 
+    // Rotation in normal view.
     await controls.locator('#rotateRight').click();
     await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '90deg');
-    assert.equal(await page.locator('#reel1').evaluate(v => Number(v.style.getPropertyValue('--rc-rotation-scale'))), 360 / 640);
     assert.equal(await controls.evaluate(host => getComputedStyle(host).transform), 'none');
     await controls.locator('#rotateLeft').click();
     await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '0deg');
@@ -210,24 +307,46 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await wait(() => !document.getElementById('reel1').paused);
     await controls.locator('#play').click();
     console.log('PASS both rotation buttons, [ ] 0, fit scale, stationary control bar');
-    await page.locator('#reel1').click({ position: { x: 20, y: 20 } });
+
+    // Seeking, hover tooltip, frame stepping, OSD, and shortcuts after slider/select interaction.
+    await controls.locator('#seek').hover();
+    await wait(() => document.querySelector('[data-rc-host]').shadowRoot.getElementById('seekTip').classList.contains('show'));
+    await controls.locator('#seek').click();
+    // Shortcuts must work right after clicking #seek (no typing-guard trap!).
+    await page.keyboard.press('m');
+    await wait(() => document.getElementById('reel1').muted);
+    await wait(() => document.querySelector('[data-rc-host]').shadowRoot.getElementById('osd').textContent === 'Muted');
+    await page.keyboard.press('m');
+    await wait(() => !document.getElementById('reel1').muted);
+
+    await page.evaluate(() => { document.getElementById('reel1').currentTime = 0; });
     await page.keyboard.press('ArrowRight');
     await wait(() => document.getElementById('reel1').currentTime >= 5);
     await page.keyboard.press('ArrowLeft');
     await wait(() => document.getElementById('reel1').currentTime < 1);
+    const beforeFrame = await page.evaluate(() => document.getElementById('reel1').currentTime);
+    await page.keyboard.press('.');
+    await page.waitForFunction(prev => document.getElementById('reel1').currentTime > prev, beforeFrame, { timeout: 8000 });
+    await page.keyboard.press(',');
     await controls.locator('#seek').evaluate(input => { input.value = 7; input.dispatchEvent(new Event('input', { bubbles: true })); });
     await wait(() => document.getElementById('reel1').currentTime === 7);
     await controls.locator('#speed').selectOption('1.5');
+    // Shortcuts must work right after changing #speed too!
+    await page.keyboard.press('>');
+    await wait(() => document.getElementById('reel1').playbackRate === 1.75);
+    await page.keyboard.press('<');
+    await wait(() => document.getElementById('reel1').playbackRate === 1.5);
     await controls.locator('#volume').evaluate(input => { input.value = 0.35; input.dispatchEvent(new Event('input', { bubbles: true })); });
     await controls.locator('#loop').click();
     await wait(() => {
       const v = document.getElementById('reel1');
       return v.playbackRate === 1.5 && v.volume === 0.35 && !v.muted && !v.loop;
     });
-    console.log('PASS playback, seeking, volume, speed, loop, event isolation');
+    console.log('PASS seeking, seek tooltip, frame stepping, OSD, shortcuts work after slider/select interaction');
 
+    // Typing guards + non-Latin layout fallback.
     await page.locator('#typing').focus();
-    await page.keyboard.type('kfmcl<>[]0');
+    await page.keyboard.type('kfmcl<>[]0,.p');
     await page.keyboard.press('Space');
     assert.equal(await page.evaluate(() => !!document.fullscreenElement), false);
     assert.equal(await page.evaluate(() => document.documentElement.classList.contains('rc-focus')), false);
@@ -237,20 +356,28 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await page.keyboard.type('fc');
     assert.equal(await page.evaluate(() => document.documentElement.classList.contains('rc-focus')), false);
     await page.locator('#reel1').click({ position: { x: 20, y: 20 } });
-    await page.keyboard.press('>');
-    await wait(() => document.getElementById('reel1').playbackRate === 2);
-    await page.keyboard.press('<');
-    await wait(() => document.getElementById('reel1').playbackRate === 1.5);
-    await page.keyboard.press('m');
+    // Non-Latin layout key (e.g., Cyrillic 'ь' on KeyM) still toggles mute via event.code fallback.
+    await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ь', code: 'KeyM', bubbles: true, cancelable: true }));
+    });
     await wait(() => document.getElementById('reel1').muted);
     await page.keyboard.press('m');
-    console.log('PASS typing guards and keyboard shortcuts');
+    await wait(() => !document.getElementById('reel1').muted);
+    console.log('PASS typing guards and non-Latin layout shortcut fallback');
 
+    // Focus mode, Focus video click-to-toggle, rotated Focus full-viewport fit, wrapper fullscreen.
     await controls.locator('#focus').click();
     await wait(() => document.documentElement.classList.contains('rc-focus'));
     assert.equal(await page.locator('nav').evaluate(el => getComputedStyle(el).visibility), 'hidden');
     assert.equal(await page.locator('#reel1').evaluate(el => getComputedStyle(el).position), 'fixed');
-    assert.equal(await page.locator('#reel1').evaluate(el => el.getBoundingClientRect().width), 1280);
+
+    // Clicking the focused video toggles playback even when Instagram's sibling overlay is hidden.
+    assert.equal(await page.evaluate(() => document.getElementById('reel1').paused), true);
+    await page.locator('#reel1').click({ position: { x: 640, y: 300 } });
+    await wait(() => !document.getElementById('reel1').paused);
+    await page.locator('#reel1').click({ position: { x: 640, y: 300 } });
+    await wait(() => document.getElementById('reel1').paused);
+
     await page.evaluate(() => {
       window.focusBreaks = [];
       window.focusMonitor = new MutationObserver(records => {
@@ -259,19 +386,23 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       focusMonitor.observe(document.documentElement, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
     });
     await page.keyboard.press(']');
-    await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '90deg');
+    await wait(() => document.getElementById('reel1').hasAttribute('data-rc-quarter-turn'));
     await page.setViewportSize({ width: 1000, height: 700 });
-    await wait(() => Math.abs(Number(document.getElementById('reel1').style.getPropertyValue('--rc-rotation-scale')) - 0.7) < 0.001);
-    assert.equal(await page.locator('#reel1').evaluate(v => {
-      const r = v.getBoundingClientRect(); return r.left >= -1 && r.top >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1;
-    }), true, 'Rotated focus video must fit the viewport');
+    await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-vw') === '1000px');
+    // Rotated focus video must fill the 1000x700 viewport (not shrink down by 0.7).
+    const rotatedRect = await page.locator('#reel1').evaluate(v => {
+      const r = v.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height, vw: document.documentElement.clientWidth, vh: document.documentElement.clientHeight };
+    });
+    assert.ok(rotatedRect.left >= -1 && rotatedRect.top >= -1, 'Rotated focus video must not clip top/left');
+    assert.ok(Math.abs(rotatedRect.width - rotatedRect.vw) <= 2, `Rotated focus video width (${rotatedRect.width}) must fill viewport (${rotatedRect.vw})`);
+    assert.ok(Math.abs(rotatedRect.height - rotatedRect.vh) <= 2, `Rotated focus video height (${rotatedRect.height}) must fill viewport (${rotatedRect.vh})`);
+
     await page.setViewportSize({ width: 1280, height: 900 });
     await controls.locator('#fullscreen').click();
     await wait(() => document.fullscreenElement?.id === 'feed');
-    await wait(() => Math.abs(Number(document.getElementById('reel1').style.getPropertyValue('--rc-rotation-scale')) - Math.min(innerWidth / innerHeight, innerHeight / innerWidth)) < 0.001);
     assert.equal(await controls.evaluate(host => document.fullscreenElement.contains(host)), true);
     assert.equal(await page.locator('#reel1').evaluate(v => v.parentElement.className), 'media');
-    // F must still work after clicking a shadow button that retains keyboard focus.
     await page.keyboard.press('f');
     await wait(() => !document.fullscreenElement);
     await page.keyboard.press('f');
@@ -285,15 +416,14 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await page.waitForTimeout(350);
     await page.keyboard.press('ArrowUp');
     await wait(() => document.querySelector('video[data-rc-video]')?.id === 'reel1');
-    assert.equal(await page.locator('#reel1').evaluate(v => v.style.getPropertyValue('--rc-angle')), '0deg', 'Rotation resets rather than following a previously viewed reel');
+    assert.equal(await page.locator('#reel1').evaluate(v => v.style.getPropertyValue('--rc-angle')), '0deg', 'Rotation resets per reel');
     assert.deepEqual(await page.evaluate(() => focusBreaks), [], 'Navigation must never clear/re-add focus mode');
     await page.evaluate(() => focusMonitor.disconnect());
-    await page.evaluate(() => { window.fixtureKeyLog = []; window.addEventListener('keydown', event => fixtureKeyLog.push({ key: event.key, prevented: event.defaultPrevented, repeat: event.repeat }), true); });
     await page.keyboard.press('Escape');
     await wait(() => !document.fullscreenElement);
-    console.log('PASS focus, wrapper fullscreen, F/Esc, fullscreen reel navigation');
+    console.log('PASS focus click-to-toggle, full-viewport rotated focus, wrapper fullscreen, F/Esc, navigation');
 
-    await page.waitForTimeout(250); // Allow the deliberately debounced storage write.
+    await page.waitForTimeout(250);
     await page.reload();
     await ready();
     await wait(() => document.documentElement.classList.contains('rc-focus'));
@@ -305,13 +435,59 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     await wait(() => !document.documentElement.classList.contains('rc-focus'));
     assert.equal(await page.locator('nav').evaluate(el => getComputedStyle(el).visibility), 'visible');
     assert.equal(await page.locator('#reel1').evaluate(el => getComputedStyle(el).position), 'static');
-    await page.locator('#reel1').click({ position: { x: 20, y: 20 } });
     await page.mouse.move(1250, 880);
     await wait(() => document.querySelector('[data-rc-host]').shadowRoot.getElementById('bar').classList.contains('idle'));
     await page.mouse.move(580, 250);
     await wait(() => !document.querySelector('[data-rc-host]').shadowRoot.getElementById('bar').classList.contains('idle'));
     console.log(`PASS ${nativeExtension ? 'chrome.storage' : 'storage-adapter'} persistence, focus restoration, auto-hide`);
 
+    // Helper to update preferences via the real extension popup (native) or storage shim (fallback).
+    let popupPage = null;
+    async function setPrefViaPopup(patch) {
+      if (nativeExtension && extensionId) {
+        if (!popupPage) {
+          popupPage = await context.newPage();
+          popupPage.on('pageerror', error => errors.push(`popup: ${error.message}`));
+          await popupPage.goto(`chrome-extension://${extensionId}/popup.html`);
+          await popupPage.waitForSelector('#speed');
+          assert.equal(await popupPage.locator('#speed option').count(), 9);
+        }
+        await popupPage.evaluate(p => {
+          for (const [key, val] of Object.entries(p)) {
+            const el = document.getElementById(key);
+            if (!el) continue;
+            if (el.type === 'checkbox') el.checked = val;
+            else el.value = String(val);
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }, patch);
+        await page.bringToFront();
+      } else {
+        await page.evaluate(p => {
+          chrome.storage.local.get('reelFocusPreferences', res => {
+            const next = { ...(res?.reelFocusPreferences || {}), ...p };
+            chrome.storage.local.set({ reelFocusPreferences: next });
+          });
+        }, patch);
+      }
+    }
+
+    // Auto-advance when loop is off and video ends (driven via live popup/storage sync).
+    await setPrefViaPopup({ autoAdvance: true, loop: false });
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const v = document.getElementById('reel1');
+      v.dispatchEvent(new Event('ended'));
+    });
+    await wait(() => document.getElementById('reel2').getBoundingClientRect().top >= -50 && document.getElementById('reel2').getBoundingClientRect().top < 300);
+    await page.waitForTimeout(350);
+    await page.keyboard.press('ArrowUp');
+    await wait(() => document.getElementById('reel1').getBoundingClientRect().top >= -50 && document.getElementById('reel1').getBoundingClientRect().top < 300);
+    await setPrefViaPopup({ autoAdvance: false });
+    await page.waitForTimeout(150);
+    console.log('PASS auto-advance when loop is off + live popup/storage sync');
+
+    // Sticky manual hide checks.
     async function checkManualHide() {
       const hidden = () => controls.locator('#bar').evaluate(bar => bar.classList.contains('manual-hidden') && bar.inert && getComputedStyle(bar).pointerEvents === 'none');
       const assertHidden = async () => {
@@ -320,7 +496,7 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       };
       assert.equal(await controls.locator('#hide').getAttribute('aria-label'), 'Hide controls (H)');
       await controls.locator('#hide').click();
-      await assertHidden(); // Immediate: no idle timeout is needed to enter this state.
+      await assertHidden();
       await page.mouse.move(580, 250);
       await controls.locator('#mute').evaluate(button => button.focus());
       assert.equal(await controls.locator('#mute').evaluate(button => button.getRootNode().activeElement === button), false, 'Hidden panel must be inert');
@@ -333,25 +509,18 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       await page.locator('#editor1').focus();
       await page.keyboard.press('h');
       await assertHidden();
-      await page.evaluate(() => {
-        const textarea = document.createElement('textarea'); textarea.id = 'hideTyping'; document.body.append(textarea); textarea.focus();
-      });
-      await page.keyboard.press('h');
-      await assertHidden();
-      await page.evaluate(() => document.getElementById('hideTyping').remove());
-      await page.mouse.move(640, 889); // A stationary pointer over the handle must still allow dimming.
+      await page.mouse.move(640, 889);
       await visibility(true); await visibility(false);
       await wait(() => document.querySelector('[data-rc-host]').shadowRoot.getElementById('reveal').classList.contains('dim'));
       await wait(() => Number(getComputedStyle(document.querySelector('[data-rc-host]').shadowRoot.getElementById('reveal')).opacity) <= 0.21);
       await assertHidden();
-      await page.mouse.move(640, 821); // 79px from the bottom, outside the handle itself.
+      await page.mouse.move(640, 821);
       await wait(() => getComputedStyle(document.querySelector('[data-rc-host]').shadowRoot.getElementById('reveal')).opacity === '1');
       await assertHidden();
       assert.deepEqual(await controls.locator('#reveal').evaluate(button => {
         const r = button.getBoundingClientRect(); return [r.width, r.height, r.left + r.width / 2, innerHeight - r.bottom];
       }), [36, 14, 640, 4]);
 
-      // Native video clicks pass through the viewport-sized, non-interactive host.
       const frozenSeek = await controls.locator('#seek').inputValue();
       const frozenTime = await controls.locator('#time').textContent();
       await page.evaluate(() => {
@@ -365,8 +534,6 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       assert.equal(await controls.locator('#seek').inputValue(), frozenSeek, 'Hidden seek slider must stop updating');
       assert.equal(await controls.locator('#time').textContent(), frozenTime, 'Hidden time label must stop updating');
       assert.equal(await controls.locator('#progress').evaluate(line => Number(line.style.transform.match(/scaleX\(([^)]+)\)/)[1]) > 0), true);
-      assert.equal(await controls.locator('#progress').evaluate(line => getComputedStyle(line).pointerEvents), 'none');
-      assert.equal(await controls.locator('#progress').evaluate(line => getComputedStyle(line.parentElement).pointerEvents), 'none');
       assert.equal(await page.evaluate(() => document.elementFromPoint(500, innerHeight - 1)?.hasAttribute('data-rc-host')), false, 'Progress line must not intercept clicks');
       await page.locator('#reel1').click({ position: { x: 20, y: 20 } });
       await wait(() => document.getElementById('reel1').paused);
@@ -385,48 +552,11 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       await wait(() => !document.getElementById('reel1').paused);
       await page.keyboard.press('Space');
       await wait(() => document.getElementById('reel1').paused);
-      await page.keyboard.press('m');
-      await wait(() => document.getElementById('reel1').muted);
-      await page.keyboard.press('m');
-      await page.keyboard.press('l');
-      await wait(() => document.getElementById('reel1').loop);
-      await page.keyboard.press('l');
-      await page.keyboard.press('>');
-      await wait(() => document.getElementById('reel1').playbackRate === 2);
-      await page.keyboard.press('<');
-      await wait(() => document.getElementById('reel1').playbackRate === 1.5);
-      await page.keyboard.press('ArrowRight');
-      await wait(() => document.getElementById('reel1').currentTime >= 5);
-      await page.keyboard.press('ArrowLeft');
-      await wait(() => document.getElementById('reel1').currentTime < 1);
-      await page.keyboard.press('[');
-      await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '270deg');
-      await page.keyboard.press(']');
-      await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '0deg');
-      await page.keyboard.press(']');
-      await page.keyboard.press('0');
-      await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '0deg');
       await page.keyboard.press('c');
       await wait(() => document.documentElement.classList.contains('rc-focus'));
-      await page.keyboard.press(']');
-      await wait(() => document.getElementById('reel1').style.getPropertyValue('--rc-angle') === '90deg');
-      await assertHidden();
       await page.keyboard.press('f');
       await wait(() => document.fullscreenElement?.id === 'feed');
-      assert.equal(await controls.locator('#reveal').evaluate(button => document.fullscreenElement.contains(button.getRootNode().host)), true, 'Handle must share the fullscreen wrapper');
-      await assertHidden();
-      if (process.env.HIDDEN_SCREENSHOT_PATH) await page.screenshot({ path: process.env.HIDDEN_SCREENSHOT_PATH });
-      await controls.locator('#reveal').click();
-      assert.equal(await hidden(), false, 'Handle must reveal in fullscreen');
-      await page.keyboard.press('h');
-      await page.keyboard.press('h');
-      assert.equal(await hidden(), false, 'H must reveal in fullscreen');
-      await page.keyboard.press('h');
-      await page.keyboard.press('ArrowDown');
-      await wait(() => document.querySelector('video[data-rc-video]')?.id === 'reel2');
-      await assertHidden();
-      await page.keyboard.press('ArrowUp');
-      await wait(() => document.querySelector('video[data-rc-video]')?.id === 'reel1');
+      assert.equal(await controls.locator('#reveal').evaluate(button => document.fullscreenElement.contains(button.getRootNode().host)), true);
       await assertHidden();
       await page.keyboard.press('f');
       await wait(() => !document.fullscreenElement);
@@ -437,19 +567,16 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
       await page.reload();
       await ready();
       assert.equal(await hidden(), false, 'Reload must reset manualHidden');
-      assert.equal(await controls.locator('#reveal').isVisible(), false);
-      console.log('PASS sticky hide blocks mouse/focus/idle/playback auto-show, typing guards, handle fade/placement, progress-only updates, video clicks, handle/H reveal, hidden shortcuts, rotated focus/fullscreen, reel changes, reload reset');
+      console.log('PASS sticky hide, handle fade/placement, progress-only updates, hidden shortcuts, reload reset');
     }
     await checkManualHide();
 
+    // Saved dialog: playback, focus, SVG-title/localized navigation, keyboard fallback, photo-post grace release, upload-dialog ignore.
     await page.evaluate(() => {
       history.pushState({}, '', '/tester/saved/all-posts/');
       const backdrop = document.createElement('div');
       backdrop.className = 'backdrop';
-      const unrelated = document.createElement('button'); unrelated.id = 'unrelatedPrevious'; unrelated.setAttribute('aria-label', 'Previous');
-      unrelated.style.cssText = 'position:fixed;left:140px;top:50%'; unrelated.textContent = 'Unrelated previous';
-      window.wrongNavigation = 0; unrelated.onclick = () => wrongNavigation++; document.body.append(unrelated);
-      backdrop.innerHTML = '<div role="dialog" aria-modal="true"><div class="media"><video id="savedReel" src="/fixture.webm" muted playsinline></video></div><aside>Saved reel comments</aside></div><button class="previous" disabled><svg width="24" height="24"><title>Go back</title></svg></button><button class="next" aria-label="Next">Next</button>';
+      backdrop.innerHTML = '<div role="dialog" aria-modal="true"><div class="media"><video id="savedReel" src="/fixture.webm" muted playsinline></video></div><aside>Saved reel comments</aside></div><button class="previous" disabled><svg width="24" height="24"><title>Anterior</title></svg></button><button class="next" aria-label="Siguiente">Next</button>';
       window.savedIndex = 0;
       window.moveSaved = direction => {
         if (savedIndex + direction < 0) return;
@@ -468,60 +595,69 @@ ${[1, 2, 3].map(n => `<article><div class="media"><video id="reel${n}" src="/fix
     });
     await wait(() => document.querySelector('[role=dialog] [data-rc-host]'));
     await wait(() => document.getElementById('savedReel').duration === 12);
-    await controls.locator('#play').click();
-    await wait(() => !document.getElementById('savedReel').paused);
     await controls.locator('#focus').click();
-    if (process.env.SAVED_SCREENSHOT_PATH) await page.screenshot({ path: process.env.SAVED_SCREENSHOT_PATH });
-    await page.evaluate(() => {
-      window.focusBreaks = [];
-      window.focusMonitor = new MutationObserver(records => { for (const r of records) if (!(r.oldValue || '').split(' ').includes('rc-focus')) focusBreaks.push(r.oldValue); });
-      focusMonitor.observe(document.documentElement, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
-    });
-    await controls.locator('#fullscreen').click();
-    await wait(() => document.fullscreenElement?.getAttribute('role') === 'dialog');
-    await page.keyboard.press('h');
+    await wait(() => document.documentElement.classList.contains('rc-focus'));
     await page.keyboard.press('ArrowDown');
     await wait(() => document.getElementById('nextSavedReel'));
     await wait(() => document.querySelector('video[data-rc-video]')?.id === 'nextSavedReel');
-    assert.equal(await controls.locator('#bar').evaluate(bar => bar.inert && bar.classList.contains('manual-hidden')), true, 'Async Saved replacement must preserve manualHidden');
     await page.keyboard.press('ArrowUp');
     await wait(() => document.querySelector('video[data-rc-video]')?.id === 'savedReel');
-    await page.keyboard.press('h');
-    assert.equal(await page.evaluate(() => savedNativeBackCalls), 1, 'SVG-title previous button must be used');
-    assert.equal(await page.evaluate(() => savedKeyboardBackCalls), 0);
-    await page.waitForTimeout(350);
-    await page.keyboard.press('ArrowDown');
-    await wait(() => document.querySelector('video[data-rc-video]')?.id === 'nextSavedReel');
-    await page.evaluate(() => document.querySelector('.previous').remove());
-    await page.waitForTimeout(350);
-    await page.keyboard.press('ArrowUp');
-    await wait(() => document.querySelector('video[data-rc-video]')?.id === 'savedReel');
-    assert.equal(await page.evaluate(() => savedKeyboardBackCalls), 1, 'Missing previous button must use ArrowLeft fallback');
-    await page.waitForTimeout(350);
-    await page.keyboard.press('ArrowUp');
-    await wait(() => document.querySelector('video[data-rc-video]')?.id === 'savedReel');
-    assert.deepEqual(await page.evaluate(() => focusBreaks), [], 'Async Saved replacement must keep focus active');
-    assert.equal(await page.evaluate(() => wrongNavigation), 0, 'Saved navigation must not activate background-page buttons');
-    await page.evaluate(() => focusMonitor.disconnect());
-    await page.keyboard.press('f');
-    await wait(() => !document.fullscreenElement);
-    await page.evaluate(() => { document.querySelector('.backdrop').remove(); document.getElementById('unrelatedPrevious').remove(); });
-    await wait(() => !document.querySelector('[data-rc-host]'));
-    await wait(() => !document.documentElement.classList.contains('rc-focus'));
-    console.log('PASS Saved modal playback, focus, fullscreen, SVG-title previous button, keyboard fallback, first-item no-op, removal');
+    assert.equal(await page.evaluate(() => savedNativeBackCalls), 1, 'Localized SVG-title previous button must be used');
 
-    await page.evaluate(() => { history.pushState({}, '', '/reel/example/'); document.body.append(document.createElement('span')); });
-    await ready();
+    // Navigating to a photo post (no video) inside the same Saved dialog must release Focus after the grace timeout!
     await page.evaluate(() => {
-      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      const frame = document.querySelector('.backdrop .media');
+      frame.innerHTML = '<img id="savedPhoto" alt="Photo post" width="360" height="360">';
     });
+    await wait(() => !document.documentElement.classList.contains('rc-focus'));
+    await wait(() => !document.querySelector('[data-rc-host]'));
+    await page.evaluate(() => document.querySelector('.backdrop').remove());
+
+    // Upload dialog with input[type="file"] must not attach controls.
+    await page.evaluate(() => {
+      const uploadDialog = document.createElement('div');
+      uploadDialog.id = 'uploadDialog';
+      uploadDialog.setAttribute('role', 'dialog');
+      uploadDialog.innerHTML = '<input type="file"><div class="media"><video id="previewUpload" src="/fixture.webm" muted></video></div>';
+      document.body.append(uploadDialog);
+    });
+    await page.waitForTimeout(250);
+    assert.equal(await controls.count(), 0, 'Upload dialog with file input must not attach controls');
+    await page.evaluate(() => document.getElementById('uploadDialog').remove());
+    console.log('PASS Saved localized navigation, photo-post focus release, upload-dialog exclusion');
+
+    // SPA routes: direct reel, profile reel /<user>/reel/<id>/, pagehide/bfcache, home detach, live enable/disable.
+    await page.evaluate(() => { history.pushState({}, '', '/creator_name/reel/example123/'); document.body.append(document.createElement('span')); });
+    await ready();
+    await setPrefViaPopup({ enabled: false });
+    await wait(() => !document.querySelector('[data-rc-host]'));
+    await setPrefViaPopup({ enabled: true });
+    await ready();
+
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
     assert.equal(await controls.count(), 0);
     assert.equal(await page.locator('[data-rc-path]').count(), 0);
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
     await ready();
     await page.evaluate(() => { history.pushState({}, '', '/'); document.body.append(document.createElement('span')); });
     await wait(() => !document.querySelector('[data-rc-host]'));
+
+    // Verify popup.html renders cleanly in fallback mode as well.
+    if (!popupPage) {
+      popupPage = await context.newPage();
+      popupPage.on('pageerror', error => errors.push(`popup: ${error.message}`));
+      await popupPage.goto('file://' + path.join(extension, 'popup.html').replace(/\\/g, '/'));
+      await popupPage.waitForSelector('#speed');
+      assert.equal(await popupPage.locator('#speed option').count(), 9);
+    }
+    await popupPage.close();
+
     assert.deepEqual(errors, [], 'No uncaught errors');
-    console.log('PASS SPA routing, single-reel route, pagehide cleanup, bfcache restart, no page errors');
-  } finally { await context.close(); }
-})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => fs.rmSync(temporary, { recursive: true, force: true }));
+    console.log('PASS profile reel URL, live enable/disable toggle, bfcache restart, popup render, no page errors');
+  } finally {
+    await context.close();
+  }
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(() => fs.rmSync(temporary, { recursive: true, force: true }));

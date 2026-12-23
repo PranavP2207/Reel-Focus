@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check syntax and manifest integrity
+        run: |
+          node --check config.js
+          node --check ui.js
+          node --check content.js
+          node --check popup.js
+          node --check tests/browser.cjs
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            if (m.manifest_version !== 3) throw new Error("Expected MV3");
+            if (JSON.stringify(m.permissions) !== JSON.stringify(["storage"])) throw new Error("Unexpected permissions");
+            const assets = [
+              ...Object.values(m.icons || {}),
+              ...Object.values(m.action?.default_icon || {}),
+              ...(m.action?.default_popup ? [m.action.default_popup] : []),
+              ...m.content_scripts.flatMap(cs => [...(cs.js || []), ...(cs.css || [])])
+            ];
+            for (const asset of assets) {
+              if (!fs.existsSync(asset)) throw new Error("Missing manifest asset: " + asset);
+            }
+            console.log("Manifest validated:", m.name, "v" + m.version);
+          '
+
+      - name: Install Playwright Chromium for offline regression suite
+        run: |
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+
+      - name: Run browser regression suite
+        run: node tests/browser.cjs

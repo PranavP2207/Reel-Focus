@@ -30,6 +30,7 @@ html.rc-focus [data-rc-path] {
   backdrop-filter: none !important;
   perspective: none !important;
   contain: none !important;
+  container-type: normal !important;
   content-visibility: visible !important;
   will-change: auto !important;
   clip-path: none !important;
@@ -43,8 +44,8 @@ html.rc-focus [data-rc-slot] {
 html.rc-focus video[data-rc-video] {
   position: fixed !important;
   inset: 50% auto auto 50% !important;
-  width: 100vw !important;
-  height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
   max-width: none !important;
   max-height: none !important;
   margin: 0 !important;
@@ -54,9 +55,13 @@ html.rc-focus video[data-rc-video] {
   visibility: visible !important;
   z-index: 2147483645 !important;
 }
+html.rc-focus video[data-rc-video][data-rc-quarter-turn] {
+  width: var(--rc-vh, 100vh) !important;
+  height: var(--rc-vw, 100vw) !important;
+}
 [data-rc-fullscreen]:fullscreen {
-  width: 100vw !important;
-  height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
   max-width: none !important;
   max-height: none !important;
   background: #09090e !important;
